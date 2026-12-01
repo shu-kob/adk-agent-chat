@@ -88,6 +88,8 @@ backend/
 ├── agent.py            # ADK Agent / Runner / Session 管理
 ├── config.py           # 環境変数読み込み・モデル設定
 ├── main.py             # FastAPI ルーティング・API エンドポイント
+├── Dockerfile          # Cloud Run デプロイ用コンテナ定義 (python:3.11-slim + uvicorn)
+├── .dockerignore       # コンテナビルド除外定義 (.env, .venv, tests 等)
 ├── requirements.txt    # バックエンド依存パッケージ
 ├── .env                # 環境設定ファイル (Git 管理外)
 ├── .env.example        # 環境変数テンプレート
@@ -118,7 +120,9 @@ backend/
 | `GOOGLE_API_KEY` | △ | なし | Google AI Studio の API キー (AI Studio 経由時に必須) |
 | `GOOGLE_GENAI_USE_VERTEXAI` | △ | `false` | `true` の場合、Vertex AI 経由で呼び出し (ADC 認証) |
 | `GOOGLE_CLOUD_PROJECT` | △ | なし | Vertex AI 使用時の GCP プロジェクト ID |
-| `GOOGLE_CLOUD_LOCATION` | - | `global` | Vertex AI のリージョン (例: `global`, `us-central1`) |
+| `GOOGLE_CLOUD_LOCATION` | - | `global` | Vertex AI のリージョン (例: `global`, `us-central1`, `asia-northeast1`) |
+| `CLOUD_RUN_REGION` | - | `local` | レスポンスヘッダ `X-CloudRun-Region` 等で返却するデプロイリージョン識別子 |
+| `TRAFFIC_CAPTURE_ENABLED` | - | `true` | `/api/chat` におけるトラフィックログファイル蓄積の有効フラグ (ベンチマーク時は `false` 指定可) |
 | `GEMINI_MODEL` | - | `gemini-3.8-flash` | チャット機能で使用する標準ベースラインモデル |
 | `SHADOW_TEST_ENABLED` | - | `false` | オンライン・シャドウテストおよび Side-by-Side 比較機能の有効フラグ |
 | `SHADOW_MODEL_ID` | - | `gemini-3.8-flash` | 既定のシャドウ評価候補モデル |
@@ -128,13 +132,15 @@ backend/
 ### 3.3 REST API エンドポイント仕様 (`backend/main.py`)
 
 #### ① `GET /api/health`
-システムヘルスチェックおよびモデル状態を取得。
+システムヘルスチェック、設定モデル状態、およびデプロイリージョン・Vertex AI ロケーション情報を取得。
 - **Response (200 OK)**:
   ```json
   {
     "status": "ok",
     "model": "gemini-3.8-flash",
-    "adk_agent": "initialized"
+    "adk_agent": "initialized",
+    "cloud_run_region": "local",
+    "vertex_location": "global"
   }
   ```
 
@@ -164,9 +170,21 @@ backend/
     "session_id": "optional-uuid-string",
     "user_id": "default_user",
     "ab_test_mode": "auto",
-    "compare_model": "random"
+    "compare_model": "random",
+    "routing_mode": "manual",
+    "max_output_tokens": 512,
+    "temperature": 0.0,
+    "thinking_budget": 0
   }
   ```
+  （※ `max_output_tokens`, `temperature`, `thinking_budget` はすべて任意指定パラメータ。省略時はモデルの標準挙動を維持）
+- **Response Headers (リージョン別レイテンシ計測メタデータ)**:
+  - `X-Server-Gemini-Ms`: Cloud Run サーバー内部で Vertex AI / Gemini 呼び出しに要した純粋時間 (ms)
+  - `X-Server-Total-Ms`: `/api/chat` ハンドラ全体のサーバー側処理時間 (ms)
+  - `X-CloudRun-Region`: `CLOUD_RUN_REGION` 設定値 (例: `asia-northeast1`, `asia-northeast2`, `local`)
+  - `X-Vertex-Location`: `GOOGLE_CLOUD_LOCATION` 設定値 (例: `asia-northeast1`, `global`)
+  - `X-Execution-Path`: 実行経路 (`adk` または `genai_sdk_fallback`)
+  - `X-Gemini-Status`: 上流呼び出しステータス (`ok`, `rate_limited_429`, `failed_precondition_400` 等)
 - **Response (200 OK)**:
   ```json
   {
