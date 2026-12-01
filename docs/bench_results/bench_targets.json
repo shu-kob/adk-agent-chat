@@ -1,0 +1,45 @@
+{
+  "project_id": "marine-access-331406",
+  "model": "gemini-3.5-flash",
+  "patterns": [
+    {
+      "id": "P1_tk_tk",
+      "label": "① 東京CR (an1) → 東京Gemini (an1)",
+      "service_name": "adk-bench-tk-tk",
+      "cr_region": "asia-northeast1",
+      "vertex_location": "asia-northeast1",
+      "url": "https://adk-bench-tk-tk-295179671849.asia-northeast1.run.app"
+    },
+    {
+      "id": "P2_os_tk",
+      "label": "② 大阪CR (an2) → 東京Gemini (an1)",
+      "service_name": "adk-bench-os-tk",
+      "cr_region": "asia-northeast2",
+      "vertex_location": "asia-northeast1",
+      "url": "https://adk-bench-os-tk-295179671849.asia-northeast2.run.app"
+    },
+    {
+      "id": "P3_tk_gl",
+      "label": "③ 東京CR (an1) → global Gemini",
+      "service_name": "adk-bench-tk-gl",
+      "cr_region": "asia-northeast1",
+      "vertex_location": "global",
+      "url": "https://adk-bench-tk-gl-295179671849.asia-northeast1.run.app"
+    },
+    {
+      "id": "P4_os_gl",
+      "label": "④ 大阪CR (an2) → global Gemini",
+      "service_name": "adk-bench-os-gl",
+      "cr_region": "asia-northeast2",
+      "vertex_location": "global",
+      "url": "https://adk-bench-os-gl-295179671849.asia-northeast2.run.app"
+    }
+  ],
+  "osaka_error_service": {
+    "service_name": "adk-bench-os-os",
+    "cr_region": "asia-northeast2",
+    "vertex_location": "asia-northeast2",
+    "label": "番外: 大阪CR (an2) → 大阪Gemini (an2)",
+    "url": "https://adk-bench-os-os-295179671849.asia-northeast2.run.app"
+  }
+}

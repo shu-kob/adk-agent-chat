@@ -11,7 +11,7 @@ import uuid
 import random
 import logging
 from typing import Optional, Dict, Any
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -20,8 +20,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(na
 logger = logging.getLogger("adk_main")
 
 # 外部設定・エージェントマネージャーの参照
-import config  # config.py から GEMINI_MODEL, GOOGLE_API_KEY, HOST, PORT を参照
-from agent import agent_manager  # agent.py から ChatAgentManager シングルトンを参照
+import config  # config.py から GEMINI_MODEL, GOOGLE_API_KEY, HOST, PORT, CLOUD_RUN_REGION, GCP_LOCATION 等を参照
+from agent import agent_manager, last_call_telemetry_var  # agent.py から ChatAgentManager シングルトンと計測用 ContextVar を参照
 
 # ==============================================================================
 # FastAPI アプリケーション初期化
@@ -58,6 +58,9 @@ class ChatRequest(BaseModel):
     ab_test_mode: Optional[str] = Field(default="auto", description="A/Bテストの表示モード ('always', 'auto', 'off')")
     compare_model: Optional[str] = Field(default="random", description="Side-by-Side 比較対象モデル ('gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-4-argon', 'random')")
     routing_mode: Optional[str] = Field(default="manual", description="ルーティングモード ('manual' または 'auto')")
+    max_output_tokens: Optional[int] = Field(default=None, description="最大出力トークン数 (レイテンシ計測等の生成制御用・省略可)")
+    temperature: Optional[float] = Field(default=None, description="生成温度パラメータ (レイテンシ計測等の生成制御用・省略可)")
+    thinking_budget: Optional[int] = Field(default=None, description="思考トークン予算 (0で思考無効化・省略可)")
 
 class ChatResponse(BaseModel):
     """
@@ -113,12 +116,14 @@ class ResetSessionResponse(BaseModel):
 @app.get("/api/health")
 async def health_check():
     """
-    システムの稼働状態および現在設定されているモデル情報を返却するヘルスチェックエンドポイント
+    システムの稼働状態、設定モデル、および Cloud Run / Vertex AI リージョン情報を返却するヘルスチェックエンドポイント
     """
     return {
         "status": "ok",
         "model": config.GEMINI_MODEL,
-        "adk_agent": "initialized"
+        "adk_agent": "initialized",
+        "cloud_run_region": config.CLOUD_RUN_REGION,
+        "vertex_location": config.GCP_LOCATION,
     }
 
 @app.get("/api/config")
@@ -150,7 +155,7 @@ from eval.traffic.diff_analyzer import compute_shadow_diff_metrics, generate_sha
 from eval.traffic.batch import GeminiBatchManager
 
 @app.post("/api/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest):
+async def chat_endpoint(request: ChatRequest, response: Response):
     """
     ユーザーからのメッセージを受け取り、Google ADK Agent 経由で応答を生成して返却するメインエンドポイント
     
@@ -158,11 +163,13 @@ async def chat_endpoint(request: ChatRequest):
     1. メッセージが空でないかバリデーション (空なら HTTP 400 を送出)
     2. session_id が指定されていない場合は新規 UUID を生成
     3. 直前までの会話コンテキスト履歴を取得
-    4. agent_manager.generate_response を呼び出して AI 応答を取得
+    4. agent_manager.generate_response を呼び出して AI 応答および純粋 Gemini 呼び出し時間 (server_gemini_ms) を取得
     5. 会話履歴の更新およびトラフィックログへの自動蓄積 (Phase 3)
     6. オンライン・シャドウテストの非同期キック
-    7. ChatResponse 形式で即時返却
+    7. サーバー側処理時間・リージョン情報のレスポンスヘッダを付与し ChatResponse 形式で返却
     """
+    req_start_perf = time.perf_counter()
+
     if not request.message or not request.message.strip():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -189,23 +196,45 @@ async def chat_endpoint(request: ChatRequest):
         f"routing={request.routing_mode} target_model={target_model}"
     )
 
-    # 3. 応答生成およびレイテンシ計測
-    start_t = time.time()
+    # 3. 応答生成およびレイテンシ計測 (ContextVar を初期化してリクエスト単位の計測値を取得)
+    last_call_telemetry_var.set(None)
+    gen_kwargs: Dict[str, Any] = {
+        "session_id": session_id,
+        "prompt": clean_message,
+        "user_id": user_id,
+        "model_name": target_model,
+    }
+    if request.max_output_tokens is not None:
+        gen_kwargs["max_output_tokens"] = request.max_output_tokens
+    if request.temperature is not None:
+        gen_kwargs["temperature"] = request.temperature
+    if request.thinking_budget is not None:
+        gen_kwargs["thinking_budget"] = request.thinking_budget
+
+    gemini_start_perf = time.perf_counter()
     try:
-        reply = await agent_manager.generate_response(
-            session_id=session_id,
-            prompt=clean_message,
-            user_id=user_id,
-            model_name=target_model
-        )
+        reply = await agent_manager.generate_response(**gen_kwargs)
     except Exception as e:
         logger.exception(f"[Chat ERROR] generate_response failed: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Agent error: {str(e)}"
         )
-    latency_ms = int((time.time() - start_t) * 1000)
-    logger.info(f"[Chat] reply generated in {latency_ms}ms (length={len(reply)})")
+    fallback_gemini_ms = (time.perf_counter() - gemini_start_perf) * 1000.0
+
+    telemetry = last_call_telemetry_var.get()
+    if telemetry is not None:
+        server_gemini_ms = float(telemetry["gemini_ms"])
+        exec_path = str(telemetry["execution_path"])
+        gemini_status = str(telemetry["gemini_status"])
+    else:
+        # 単体テストで generate_response がモック差し替えされた場合のフォールバック計測値
+        server_gemini_ms = fallback_gemini_ms
+        exec_path = agent_manager.last_execution_path or "mock"
+        gemini_status = "ok"
+
+    latency_ms = int(round(server_gemini_ms))
+    logger.info(f"[Chat] reply generated in {latency_ms}ms (length={len(reply)}, path={exec_path})")
 
     # 4. 会話履歴へのターン追加
     agent_manager.append_conversation_turn(session_id, "user", clean_message)
@@ -218,21 +247,22 @@ async def chat_endpoint(request: ChatRequest):
         f"Google ADK and Gemini ({config.GEMINI_MODEL}). "
         "Respond concisely and accurately in markdown format when appropriate."
     )
-    try:
-        global_traffic_store.record_interaction(
-            session_id=session_id,
-            input_text=clean_message,
-            conversation_context=context,
-            output_text=reply,
-            model_id=config.GEMINI_MODEL,
-            provider_route=provider_route,
-            instruction=instruction,
-            generation_config={"temperature": 0.0},
-            latency_ms=latency_ms
-        )
-    except Exception:
-        # ログ保存失敗がチャット応答自体をブロックしないよう例外ハンドリング
-        pass
+    if config.TRAFFIC_CAPTURE_ENABLED:
+        try:
+            global_traffic_store.record_interaction(
+                session_id=session_id,
+                input_text=clean_message,
+                conversation_context=context,
+                output_text=reply,
+                model_id=config.GEMINI_MODEL,
+                provider_route=provider_route,
+                instruction=instruction,
+                generation_config={"temperature": request.temperature if request.temperature is not None else 0.0},
+                latency_ms=latency_ms
+            )
+        except Exception:
+            # ログ保存失敗がチャット応答自体をブロックしないよう例外ハンドリング
+            pass
 
     # 5. A/B テスト (Side-by-Side) または非同期シャドウテストの実行
     ab_test_payload = None
@@ -280,6 +310,16 @@ async def chat_endpoint(request: ChatRequest):
             )
         except Exception:
             pass
+
+    server_total_ms = max((time.perf_counter() - req_start_perf) * 1000.0, server_gemini_ms)
+
+    # 6. リージョン別レイテンシ検証用の計測レスポンスヘッダ付与
+    response.headers["X-Server-Gemini-Ms"] = f"{server_gemini_ms:.2f}"
+    response.headers["X-Server-Total-Ms"] = f"{server_total_ms:.2f}"
+    response.headers["X-CloudRun-Region"] = config.CLOUD_RUN_REGION
+    response.headers["X-Vertex-Location"] = config.GCP_LOCATION
+    response.headers["X-Execution-Path"] = exec_path
+    response.headers["X-Gemini-Status"] = gemini_status
 
     return ChatResponse(
         reply=reply,

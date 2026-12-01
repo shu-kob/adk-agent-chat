@@ -27,6 +27,12 @@ GCP_PROJECT: str = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip().strip('"\'')
 # Vertex AI 使用時のリージョン (例: 'global', 'us-central1', 'asia-northeast1')
 GCP_LOCATION: str = os.getenv("GOOGLE_CLOUD_LOCATION", "global").strip().strip('"\'')
 
+# Cloud Run 実行リージョン識別子 (レスポンスヘッダ X-CloudRun-Region 表示用、ローカル既定: 'local')
+CLOUD_RUN_REGION: str = os.getenv("CLOUD_RUN_REGION", "local").strip().strip('"\'')
+
+# トラフィックログファイル蓄積の有効化フラグ (ベンチマーク時にディスクI/Oを抑制する場合は false 指定可)
+TRAFFIC_CAPTURE_ENABLED: bool = os.getenv("TRAFFIC_CAPTURE_ENABLED", "true").lower() in ("true", "1", "yes")
+
 # ==============================================================================
 # チャットボット モデル & サーバー設定
 # ==============================================================================
